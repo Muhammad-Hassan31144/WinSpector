@@ -14,10 +14,10 @@ Explicit local folders approved for inspection. Drive roots are rejected.
 .PARAMETER DirectoryDepth
 Number of levels to descend below each root. Zero lists immediate children.
 .PARAMETER Sections
-Requested sections. Disabled sections are reported as SKIPPED.
+Requested sections. Unsupported providers are reported as errors.
 .EXAMPLE
 .\WinSpector.ps1 -Sections InstalledSoftware -OutputFilename '.\safety-check.txt'
-Writes a SKIPPED result without querying Windows Installer.
+Writes an installed-software report from registry uninstall entries without querying Windows Installer.
 #>
 
 #Requires -Version 5.1
@@ -103,14 +103,86 @@ function Write-Fields([System.Collections.IDictionary]$Fields) {
 }
 
 function Enumerate-Firewall {
-    # The rule object alone does not establish protocol or address constraints.
-    Write-ReportLine 'Coverage: rule metadata only. Protocol and addresses are unavailable.'
+    Write-ReportLine 'Coverage: rule metadata with protocol, port and address filters.'
     foreach ($rule in (Get-NetFirewallRule | Sort-Object DisplayName)) {
+        $portFilter = Get-NetFirewallPortFilter -AssociatedNetFirewallRule $rule -ErrorAction Stop
+        $addressFilter = Get-NetFirewallAddressFilter -AssociatedNetFirewallRule $rule -ErrorAction Stop
         Write-Fields ([ordered]@{
-            Name      = $rule.DisplayName
-            Enabled   = $rule.Enabled
-            Direction = $rule.Direction
-            Action    = $rule.Action
+            Name          = $rule.DisplayName
+            Enabled       = $rule.Enabled
+            Direction     = $rule.Direction
+            Action        = $rule.Action
+            Protocol      = $portFilter.Protocol
+            LocalPort     = (@($portFilter.LocalPort) -join ',')
+            RemotePort    = (@($portFilter.RemotePort) -join ',')
+            LocalAddress  = (@($addressFilter.LocalAddress) -join ',')
+            RemoteAddress = (@($addressFilter.RemoteAddress) -join ',')
+        })
+    }
+}
+
+function Enumerate-InstalledSoftware {
+    # Read uninstall registrations directly; never invoke Windows Installer.
+    $uninstallKeys = @(
+        'HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\Uninstall\*',
+        'HKLM:\SOFTWARE\WOW6432Node\Microsoft\Windows\CurrentVersion\Uninstall\*',
+        'HKCU:\SOFTWARE\Microsoft\Windows\CurrentVersion\Uninstall\*'
+    )
+    foreach ($key in $uninstallKeys) {
+        try {
+            $entries = @(Get-ItemProperty -Path $key -ErrorAction Stop)
+        } catch {
+            if ($_.Exception -is [System.Management.Automation.ItemNotFoundException] -or
+                $_.CategoryInfo.Category -eq [System.Management.Automation.ErrorCategory]::ObjectNotFound) {
+                continue
+            }
+            Write-Problem $_.Exception.Message
+            continue
+        }
+        foreach ($entry in $entries) {
+            $displayName = [string]$entry.DisplayName
+            if ([string]::IsNullOrWhiteSpace($displayName)) { continue }
+            Write-Fields ([ordered]@{
+                Name        = $displayName
+                Version     = [string]$entry.DisplayVersion
+                Publisher   = [string]$entry.Publisher
+                InstallDate = [string]$entry.InstallDate
+            })
+        }
+    }
+}
+
+function ConvertTo-TaskActionText($Action) {
+    if ($null -eq $Action) { return '' }
+    if ($Action -is [string]) { return $Action }
+    $parts = @()
+    foreach ($name in 'Execute','Arguments','WorkingDirectory','ClassId') {
+        $property = $Action.PSObject.Properties[$name]
+        if ($null -eq $property) { continue }
+        $value = [string]$property.Value
+        if (![string]::IsNullOrWhiteSpace($value)) {
+            $parts += ('{0}={1}' -f $name, $value)
+        }
+    }
+    if (!$parts.Count) { return [string]$Action }
+    return ($parts -join ' ')
+}
+
+function Enumerate-ScheduledTasks {
+    foreach ($task in (Get-ScheduledTask -ErrorAction Stop | Sort-Object TaskPath, TaskName)) {
+        $actionText = @()
+        if ($null -ne $task.Actions) {
+            foreach ($action in @($task.Actions)) {
+                $text = ConvertTo-TaskActionText $action
+                if (![string]::IsNullOrWhiteSpace($text)) { $actionText += $text }
+            }
+        }
+        $taskName = [string]$task.TaskPath + [string]$task.TaskName
+        Write-Fields ([ordered]@{
+            Name    = $taskName
+            State   = [string]$task.State
+            Author  = [string]$task.Author
+            Actions = ($actionText -join ' | ')
         })
     }
 }
@@ -130,7 +202,7 @@ function Enumerate-Services {
 
 function Write-DirectoryItems([string]$Path, [int]$Level, [string]$Section) {
     try {
-        $items = Get-ChildItem -LiteralPath $Path -ErrorAction Stop
+        $items = Get-ChildItem -LiteralPath $Path -Force -ErrorAction Stop
     } catch {
         Write-Problem $_.Exception.Message
         return
@@ -150,7 +222,7 @@ function Write-DirectoryItems([string]$Path, [int]$Level, [string]$Section) {
                 Write-Problem $_.Exception.Message
                 continue
             }
-            Write-ReportLine ("{0}: {1}" -f $child, ($acl.Access | Out-String))
+            Write-ReportLine ("{0}: {1}" -f $child, ($acl.Access | Out-String -Width 4096))
         } else {
             Write-ReportLine (('  ' * $Level) + $item.Name)
         }
@@ -161,23 +233,39 @@ function Write-DirectoryItems([string]$Path, [int]$Level, [string]$Section) {
     }
 }
 
-function Enumerate-SAMPermissions {
-    if ($env:SystemRoot -ne 'C:\Windows' -or
-        ([Environment]::Is64BitOperatingSystem -and ![Environment]::Is64BitProcess)) {
-        throw 'Unsupported Windows path or redirected process. SAM permissions unavailable.'
+function Write-RootPermissions([string]$Path) {
+    try {
+        $acl = Get-Acl -LiteralPath $Path -ErrorAction Stop
+    } catch {
+        Write-Problem $_.Exception.Message
+        return
     }
-    $acl = Get-Acl -LiteralPath 'C:\Windows\System32\config\SAM' -ErrorAction Stop
-    Write-ReportLine ($acl.Access | Out-String)
+    Write-ReportLine ("{0}: {1}" -f $Path, ($acl.Access | Out-String -Width 4096))
+    $run.Records++
+}
+
+function Enumerate-SAMPermissions {
+    if ([string]::IsNullOrWhiteSpace($env:SystemRoot)) {
+        throw 'Windows system root is unavailable. SAM permissions unavailable.'
+    }
+    $systemRoot = ConvertTo-ScopePath $env:SystemRoot
+    $configPath = if ([Environment]::Is64BitOperatingSystem -and ![Environment]::Is64BitProcess) {
+        "$systemRoot\Sysnative\config\SAM"
+    } else {
+        "$systemRoot\System32\config\SAM"
+    }
+    $acl = Get-Acl -LiteralPath $configPath -ErrorAction Stop
+    Write-ReportLine ("{0}: {1}" -f $configPath, ($acl.Access | Out-String -Width 4096))
     $run.Records++
 }
 
 function Enumerate-NetworkInfo {
-    $arpTable = arp -a | Out-String
+    $arpTable = arp -a | Out-String -Width 4096
     if ($LASTEXITCODE -ne 0) { throw "arp failed with exit code $LASTEXITCODE" }
-    $netstatOutput = netstat -an | Out-String
+    $netstatOutput = netstat -an | Out-String -Width 4096
     if ($LASTEXITCODE -ne 0) { throw "netstat failed with exit code $LASTEXITCODE" }
-    $dnsInfo = Get-DnsClientServerAddress | Format-Table | Out-String
-    $ipConfig = Get-NetIPConfiguration | Format-Table | Out-String
+    $dnsInfo = Get-DnsClientServerAddress | Format-Table -AutoSize | Out-String -Width 4096
+    $ipConfig = Get-NetIPConfiguration | Format-Table -AutoSize | Out-String -Width 4096
     Write-ReportLine "ARP Table:`n$arpTable"
     Write-ReportLine "Netstat Output:`n$netstatOutput"
     Write-ReportLine "DNS Server Addresses:`n$dnsInfo"
@@ -192,8 +280,8 @@ function Invoke-Section([string]$Section) {
     Write-ReportLine "`n[$Section]"
     try {
         switch ($Section) {
-            'InstalledSoftware' { $skip = 'Disabled to avoid Windows Installer consistency checks and repairs.' }
-            'ScheduledTasks'    { $skip = 'Disabled. Task action reporting is unreliable.' }
+            'InstalledSoftware' { Enumerate-InstalledSoftware }
+            'ScheduledTasks'    { Enumerate-ScheduledTasks }
             'Firewall'          { Enumerate-Firewall }
             'Services'          { Enumerate-Services }
             'Network'           { Enumerate-NetworkInfo }
@@ -201,6 +289,7 @@ function Invoke-Section([string]$Section) {
             { $_ -in 'FilePermissions','DirectoryListing' } {
                 foreach ($folder in $roots) {
                     Write-ReportLine "Root: $folder"
+                    if ($Section -eq 'FilePermissions') { Write-RootPermissions $folder }
                     Write-DirectoryItems $folder 0 $Section
                 }
             }

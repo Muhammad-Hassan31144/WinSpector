@@ -20,7 +20,8 @@ if you need to check for later changes. It is not a signature.
 ## Safety check
 
 In an elevated PowerShell session, choose a fresh output name in a private
-directory. This example exercises report creation without running a collector.
+directory. This example exercises report creation with a read-only registry
+collector and does not query Windows Installer.
 
 ```powershell
 .\WinSpector.ps1 -Sections InstalledSoftware -OutputFilename '.\safety-check.txt'
@@ -28,7 +29,7 @@ $LASTEXITCODE
 Get-FileHash -LiteralPath '.\safety-check.txt' -Algorithm SHA256
 ```
 
-Expect exit code **2**, a report ending in `Final outcome: SKIPPED` and a
+Expect exit code **0**, a report ending in `Final outcome: SUCCESS` and a
 hash matching the console. A second attempt with the same filename should
 return **1** and preserve the original file.
 
@@ -36,14 +37,17 @@ return **1** and preserve the original file.
 
 | Section | Default | Coverage |
 | --- | --- | --- |
-| Firewall | Yes | Rule name, enabled state, direction and action. No protocol or address claims. |
+| Firewall | Yes | Rule name, enabled state, direction, action, protocol, ports and local/remote address filters. |
 | Services | Yes | Service status, start mode and logon account. Missing details are errors. |
 | Network | Yes | Local network command output and DNS/IP summaries. Command failures are reported. |
-| FilePermissions | No | ACL display for eligible children of explicitly selected folders. |
-| DirectoryListing | No | Eligible child names grouped by selected root. |
-| SAMPermissions | No | Separate fixed-file ACL check. Only the original Windows location and native process architecture are supported. |
-| InstalledSoftware | Disabled | Always skipped. The old query could trigger [Windows Installer repairs](https://learn.microsoft.com/en-us/troubleshoot/windows-server/admin-development/windows-installer-reconfigured-all-applications). |
-| ScheduledTasks | Disabled | Always skipped. The previous task action expression was unreliable. |
+| FilePermissions | No | Root and eligible child ACLs, including hidden children, below explicitly selected folders. |
+| DirectoryListing | No | Eligible child names, including hidden children, grouped by selected root. |
+| SAMPermissions | No | SAM file ACL below `%SystemRoot%`, using the native location or the `Sysnative` alias for a 32-bit process on 64-bit Windows. |
+| InstalledSoftware | No | Registry uninstall entries for per-machine 64-bit, per-machine 32-bit and current-user installations. It never queries [Windows Installer](https://learn.microsoft.com/en-us/troubleshoot/windows-server/admin-development/windows-installer-reconfigured-all-applications). |
+| ScheduledTasks | No | Task path, name, state, author and action executable/arguments/working directory. |
+
+The default selection remains Firewall, Services and Network. A default report
+says nothing about the other five sections; request them explicitly.
 
 - `-Sections` accepts the names above. Unknown, repeated and empty selections are rejected.
 - `-OutputFilename` defaults to `.\WinSpector.txt`. Its parent must already exist.
@@ -57,14 +61,15 @@ return **1** and preserve the original file.
   selected roots and exclusions.
 - `-DirectoryDepth` applies to both directory-based sections. The default is 3,
   the range is 0 through 32, and 0 includes only immediate children.
-  The traversal skips reparse points and uses normal PowerShell visibility.
-  Hidden entries and the root ACL are outside coverage. Omission counts refer
-  to entries skipped by scope checks, not the size of their subtrees.
+  FilePermissions includes the ACL of each selected root. Both sections include
+  hidden entries and skip reparse points. Excluded subtrees and the contents of
+  skipped reparse points remain outside coverage. Omission counts refer to
+  entries skipped by scope checks, not the size of their subtrees.
 - Path checks assume stable, trusted directories. They do not protect against
   concurrent replacement of files or folders. Avoid changing or untrusted trees.
 - Reports stream to disk, but individual directory listings and command results
-  can still consume memory. ACL and network display tables can abbreviate long
-  values. Treat them as summaries.
+  can still consume memory. ACL and network display tables use a wide output
+  width but remain summaries; very long values can still wrap or be shortened.
 
 ## Reading a report
 
@@ -77,7 +82,7 @@ error. Network records count output blocks.
 | --- | --- |
 | 0 | Every requested section succeeded within its stated coverage. |
 | 1 | Preflight or report failure, or failed collection with no successful or partially successful sections. |
-| 2 | Partial results or all requested sections skipped. |
+| 2 | Partial results: at least one requested section succeeded or returned partial records, but not all sections succeeded. |
 
 Parameter binding errors can terminate before the script body starts.
 Always check both the process result and the report footer. A filename ending
