@@ -1,71 +1,103 @@
+# WinSpector
 
-# WinSpector: Enhanced System Enumeration Script,
+WinSpector writes a local Windows audit report to a new UTF-8 text file.
+It prints progress, section outcomes and a SHA-256 checksum to the console.
+There is no console-only mode.
 
-**WinSpector** is a PowerShell script designed for comprehensive system enumeration on Windows 10 and above.,
-It gathers detailed information from your system to help with security assessments, red teaming, or system administration tasks.,
+## Requirements
 
-## Features,
+Use an authorized, elevated Windows session in a trusted working directory.
+The script targets Windows PowerShell 5.1 and PowerShell 7 on Windows.
+Windows module availability varies. The offline tests exercise report and
+scope logic independently of the Windows providers.
 
-- **Firewall Enumeration:** Lists firewall rules with details such as direction, protocol, and remote/local addresses.,
-- **Installed Software:** Retrieves installed software information using modern cmdlets.,
-- **Scheduled Tasks:** Enumerates scheduled tasks along with execution details.,
-- **Service Enumeration:** Lists services including status, startup type, and logon account.,
-- **File and Folder Permissions:** Recursively enumerates permissions across specified directories.,
-- **Full Directory Listing:** Provides a tree-like directory listing up to a user-defined depth.,
-- **SAM File Permissions:** Retrieves Access Control List (ACL) details for the SAM file.,
-- **Network Information:** Gathers ARP, netstat, DNS server, and IP configuration details.,
+Use an existing, access-controlled local folder for reports. The script
+inherits directory permissions. It does not set ACLs, encrypt files or
+delete expired evidence. Restrict access to completed and partial files,
+and follow the engagement's retention rules. Keep the checksum separately
+if you need to check for later changes. It is not a signature.
 
-## Prerequisites,
+## Safety check
 
-- **Operating System:** Windows 10 or above.,
-- **PowerShell Version:** PowerShell 5.1 or later.,
-- **Privileges:** Must be run as Administrator.,
+In an elevated PowerShell session, choose a fresh output name in a private
+directory. This example exercises report creation without running a collector.
 
-## Usage,
-
-Run the script using PowerShell with a bypass for the execution policy.,
-
-### Display Output in Console,
-```cmd
-powershell -ExecutionPolicy Bypass -File .\\WinSpector.ps1,
-```
-
-### Write Output to a File,
-```cmd
-powershell -ExecutionPolicy Bypass -File .\\WinSpector.ps1 -OutputFilename \"C:\\Temp\\SystemReport.txt\",
-```
-
-### Advanced Options,
-
-- **-ExcludeDirectories:** Directories to exclude from file and folder permissions enumeration.,
-- **-ScanDirectories:** Directories to scan. *(Default: C:\\)*,
-- **-DirectoryDepth:** Maximum recursion depth for directory listing. *(Default: 3)*,
-- **-Sections:** Enable or disable specific sections. Options include:,
-  - `Firewall`,
-  - `InstalledSoftware`,
-  - `ScheduledTasks`,
-  - `Services`,
-  - `FilePermissions`,
-  - `DirectoryListing`,
-  - `SAMPermissions`,
-  - `Network`,
-",
-### Example,
 ```powershell
-.\\WinSpector.ps1 -OutputFilename \"C:\\Temp\\SystemReport.txt\" -ExcludeDirectories @(\"C:\\Windows\", \"C:\\Program Files\") -ScanDirectories @(\"C:\\Users\") -DirectoryDepth 2 -Sections @(\"FilePermissions\", \"DirectoryListing\", \"Network\"),
+.\WinSpector.ps1 -Sections InstalledSoftware -OutputFilename '.\safety-check.txt'
+$LASTEXITCODE
+Get-FileHash -LiteralPath '.\safety-check.txt' -Algorithm SHA256
 ```
 
-### Execution Flow,
-1. **Firewall Enumeration:** Retrieves and formats firewall rule details.,
-2. **Installed Software:** Enumerates software installed on the system.,
-3. **Scheduled Tasks:** Collects details about scheduled tasks.,
-4. **Service Enumeration:** Gathers information on system services.,
-5. **File and Folder Permissions:** Recursively scans specified directories for permission details.,
-6. **Full Directory Listing:** Outputs a directory tree up to the defined depth.,
-7. **SAM File Permissions:** Retrieves ACLs for the SAM file.,
-8. **Network Information:** Outputs network configuration details, including ARP, netstat, DNS, and IP settings.,
+Expect exit code **2**, a report ending in `Final outcome: SKIPPED` and a
+hash matching the console. A second attempt with the same filename should
+return **1** and preserve the original file.
 
-### Disclaimer,
-This tool is provided for educational and authorized security testing purposes only.,
-Use it responsibly and ensure you have appropriate permissions before running this script on any system.
+## Scope and limitations
 
+| Section | Default | Coverage |
+| --- | --- | --- |
+| Firewall | Yes | Rule name, enabled state, direction and action. No protocol or address claims. |
+| Services | Yes | Service status, start mode and logon account. Missing details are errors. |
+| Network | Yes | Local network command output and DNS/IP summaries. Command failures are reported. |
+| FilePermissions | No | ACL display for eligible children of explicitly selected folders. |
+| DirectoryListing | No | Eligible child names grouped by selected root. |
+| SAMPermissions | No | Separate fixed-file ACL check. Only the original Windows location and native process architecture are supported. |
+| InstalledSoftware | Disabled | Always skipped. The old query could trigger [Windows Installer repairs](https://learn.microsoft.com/en-us/troubleshoot/windows-server/admin-development/windows-installer-reconfigured-all-applications). |
+| ScheduledTasks | Disabled | Always skipped. The previous task action expression was unreliable. |
+
+- `-Sections` accepts the names above. Unknown, repeated and empty selections are rejected.
+- `-OutputFilename` defaults to `.\WinSpector.txt`. Its parent must already exist.
+  The suffix `.partial` is reserved. A conflicting destination or staging file stops the run.
+- `-ScanDirectories` is required for both directory-based sections. Use explicit,
+  non-overlapping absolute local folders on fixed drives. Drive roots, shares, wildcard paths,
+  parent references, tilde aliases and reparse points in the root path are rejected.
+- `-ExcludeDirectories` adds absolute subtrees to the built-in exclusions
+  `C:\Windows` and `C:\Program Files`. Exclusions apply to both directory-based
+  sections. They do not control the separate SAM check. Keep reports outside
+  selected roots and exclusions.
+- `-DirectoryDepth` applies to both directory-based sections. The default is 3,
+  the range is 0 through 32, and 0 includes only immediate children.
+  The traversal skips reparse points and uses normal PowerShell visibility.
+  Hidden entries and the root ACL are outside coverage. Omission counts refer
+  to entries skipped by scope checks, not the size of their subtrees.
+- Path checks assume stable, trusted directories. They do not protect against
+  concurrent replacement of files or folders. Avoid changing or untrusted trees.
+- Reports stream to disk, but individual directory listings and command results
+  can still consume memory. ACL and network display tables can abbreviate long
+  values. Treat them as summaries.
+
+## Reading a report
+
+A report records its version, a generated assessment ID, UTC start and end
+times, requested sections, directory scope when applicable, per-section
+counts and final outcome. A zero-record success is distinct from a provider
+error. Network records count output blocks.
+
+| Exit code | Meaning |
+| --- | --- |
+| 0 | Every requested section succeeded within its stated coverage. |
+| 1 | Preflight or report failure, or failed collection with no successful or partially successful sections. |
+| 2 | Partial results or all requested sections skipped. |
+
+Parameter binding errors can terminate before the script body starts.
+Always check both the process result and the report footer. A filename ending
+in `.partial` means publication did not finish, even if a footer is present.
+The script creates that file exclusively, flushes after each section and
+renames it only after closing and hashing it. A finalized report can describe
+a failed run. The console reports the checksum only after publication.
+
+## Regression tests
+
+Run from the repository root. No elevation, external modules or live inventory
+are required. The suite parses the script, uses synthetic filesystem entries
+and writes temporary reports in a fresh test directory.
+
+```powershell
+powershell.exe -NoProfile -File .\tests\safety.ps1
+pwsh -NoProfile -File .\tests\safety.ps1
+```
+
+Run both on Windows before claiming compatibility. The offline suite does
+not exercise Windows providers, elevation, actual NTFS junctions or device
+redirection. The safety check above separately exercises the Windows entry
+point and report publication.
